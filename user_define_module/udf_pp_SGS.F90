@@ -96,6 +96,17 @@ module udf_pp_SGS
             call bcast(filenumb)
             call SGSPi2Dlocal(filenumb)
             !
+        elseif(trim(readmode)=='Pi2DDilat') then
+          ! 
+            if(mpirank == 0) then
+                print* ," ** Use SGSPi2DDilat"
+                call readkeyboad(inputfile) 
+                read(inputfile,'(i4)') filenumb
+                print*,' ** Filenumb: ',filenumb
+            endif
+            call bcast(filenumb)
+            call SGSPi2DDilat(filenumb)
+            !
         elseif(trim(readmode)=='E2D') then
           ! 
             if(mpirank == 0) then
@@ -1059,6 +1070,231 @@ module udf_pp_SGS
       deallocate(Pis1,Pis2,Pim2,Pim3,Pid)
       !
     end subroutine SGSPi2Dlocal
+    !
+    subroutine SGSPi2DDilat(thefilenumb)
+      !
+      !
+      use, intrinsic :: iso_c_binding
+      use readwrite, only : readinput
+      use fftwlink
+      use commvar,only : time,nstep,im,jm,km,ia,ja,ka
+      use commarray, only: vel, rho
+      use hdf5io
+      use utility,  only : listinit,listwrite
+      use parallel, only : bcast, pmax, pmin, psum, lio, parallelini,mpistop
+      use solver, only: refcal
+      include 'fftw3-mpi.f03'
+      !
+      integer,intent(in) :: thefilenumb
+      integer :: fh
+      integer :: i,j,k,m,n
+      character(len=128) :: infilename,outfilename,outfilename2
+      character(len=4) :: stepname,mname
+      real(8), allocatable, dimension(:,:,:) :: kvec
+      real(8), allocatable, dimension(:,:) :: ksq,Gl
+      complex(8) :: imag
+      real(8),allocatable,dimension(:) :: l_lim
+      integer :: num_l,num_alpha,num_alphamin
+      integer :: hand_a,hand_b
+      real(8) :: l_min, ratio_max, ratio_min
+      real(8), allocatable, dimension(:) :: Pibig,Pismall
+      complex(C_DOUBLE_COMPLEX), pointer, dimension(:,:) :: uiuitheta, uiuithetaf
+      complex(C_DOUBLE_COMPLEX), pointer, dimension(:,:,:) :: w, wf
+      complex(C_DOUBLE_COMPLEX), pointer, dimension(:,:,:,:) :: Af,A
+      !
+      type(C_PTR) :: forward_plan,backward_plan
+      type(C_PTR) :: c_w,c_wf,c_uiuitheta,c_Af,c_A, c_uiuithetaf
+      !
+      integer,dimension(8) :: value
+      character(len=1) :: modeio
+      logical :: loutput
+      !
+      call readinput
+      call refcal
+      if(mpirank==0)  print*, '** refcal done!'
+      !
+      modeio='h'
+      ! Initialization
+      call fftw_mpi_init()
+      if(mpirank==0)  print *, "fftw_mpi initialized"
+      !
+      if(mpirank==0)  print *, "ia:",ia,",ja:",ja
+      !
+      call mpisizedis_fftw
+      if(mpirank==0)  print*, '** mpisizedis & parapp done!'
+      !
+      call parallelini
+      if(mpirank==0)  print*, '** parallelini done!'
+      !
+      !!!! Read velocity and density field
+      allocate(vel(0:im,0:jm,0:km,1:2))
+      !
+      if (thefilenumb .ne. 0) then
+        write(stepname,'(i4.4)')thefilenumb
+        infilename='outdat/flowfield'//stepname//'.'//modeio//'5'
+      else
+        infilename='outdat/flowfield.'//modeio//'5'
+      endif
+      !
+      call h5io_init(filename=infilename,mode='read')
+      !
+      call h5read(varname='u1', var=vel(0:im,0:jm,0:km,1),mode = modeio)
+      call h5read(varname='u2', var=vel(0:im,0:jm,0:km,2),mode = modeio)
+      call h5read(varname='time',var=time)
+      call h5read(varname='nstep',var=nstep)
+      !
+      call h5io_end
+      !
+      call mpi_barrier(mpi_comm_world,ierr)
+      !
+      if(mpirank==0)  print *, "Field read finish!"
+      !
+      !!!! Prepare initial field in Fourier space
+      !! velocity
+      c_w = fftw_alloc_complex(2*alloc_local)
+      call c_f_pointer(c_w, w, [imfftw,jmfftw,2_C_SIZE_T])
+      c_wf = fftw_alloc_complex(2*alloc_local)
+      call c_f_pointer(c_wf, wf, [imfftw,jmfftw,2_C_SIZE_T])
+      c_Af = fftw_alloc_complex(4*alloc_local)
+      call c_f_pointer(c_Af, Af, [imfftw,jmfftw,2_C_SIZE_T,2_C_SIZE_T])
+      c_A = fftw_alloc_complex(4*alloc_local)
+      call c_f_pointer(c_A, A, [imfftw,jmfftw,2_C_SIZE_T,2_C_SIZE_T])
+      c_uiuitheta = fftw_alloc_complex(alloc_local)
+      call c_f_pointer(c_uiuitheta, uiuitheta, [imfftw,jmfftw])
+      c_uiuithetaf = fftw_alloc_complex(alloc_local)
+      call c_f_pointer(c_uiuithetaf, uiuithetaf, [imfftw,jmfftw])
+      !
+      forward_plan = fftw_mpi_plan_dft_2d(jafftw,iafftw, uiuitheta,uiuitheta, MPI_COMM_WORLD, FFTW_FORWARD, FFTW_MEASURE)
+      backward_plan = fftw_mpi_plan_dft_2d(jafftw,iafftw, uiuitheta,uiuitheta, MPI_COMM_WORLD, FFTW_BACKWARD, FFTW_MEASURE)
+      !
+      !
+      do i=1,2
+        w(1:im,1:jm,i) = CMPLX(vel(1:im,1:jm,0,i), 0.d0, C_INTPTR_T)
+      enddo
+      !
+      !After this bloc, w1 is (rho*u1) in spectral space
+      call fft2dvector(w,forward_plan)
+      allocate(kvec(1:im,1:jm,1:2),ksq(1:im,1:jm))
+      call NewGenerateWave(im,jm,ia,ja,j0f,kvec)
+      ksq = kvec(:,:,1)**2 + kvec(:,:,2)**2
+      !
+      call vector_gradient_2d(A, w, kvec)
+      !
+      call ifft2dvector(w,backward_plan)
+      call ifft2dtensor(A,backward_plan)
+      uiuitheta = 0.d0
+      do i=1,2
+      do j=1,2
+      uiuitheta = uiuitheta + w(:,:,i)*w(:,:,i)*A(:,:,j,j)
+      end do
+      end do
+      call fft2dvector(w,forward_plan)
+      call fft2dtensor(A,forward_plan)
+      call fft2d(uiuitheta,forward_plan)
+      !
+      !
+      !
+      !! wavenumber
+      allocate(Gl(1:im,1:jm))
+      
+      !
+      !! Imaginary number prepare
+      imag = CMPLX(0.d0,1.d0,8)
+      !
+      !
+      if(mpirank==0)  print *, "Velocity field and wavenum prepare finish"
+      !!!! Prepare l,alpha and others
+      call readSGSinput(num_l,num_alpha,num_alphamin,ratio_max,ratio_min,loutput)
+      l_min = 2*pi/ia
+      allocate(l_lim(1:num_l))
+      !
+      call SGSscale_allocate(num_l,l_min,ratio_max,ratio_min,l_lim)
+      !
+      if(mpirank==0)  print *, "Integrate point allocated"
+      !
+      !
+      call mpi_barrier(mpi_comm_world,ierr)
+      !
+      !!!!
+      allocate(Pibig(1:num_l),Pismall(1:num_l))
+      !
+      !
+      !
+      Pibig=0.d0
+      Pismall=0.d0
+      !
+      if(mpirank==0)  print *, "Array allocated and initialized"
+      !
+      do m=1,num_l
+        !
+        !!!!!! Filter to get Sij filted by l
+        if(mpirank==0)  print *, '* l = ', l_lim(m) ,' at', m, '/', num_l
+        !
+        !
+        !!!! Velocity Favre average and density average
+        ! After this bloc, w1 is (rho*u1) in spectral space
+        Gl = exp(-ksq*l_lim(m)**2*0.5d0) ! Filtre scale :l
+        do i=1,2
+        wf(:,:,i)=w(:,:,i)*Gl
+        enddo
+        uiuithetaf = uiuitheta*Gl
+        !
+        call vector_gradient_2d(Af, wf, kvec)
+        !
+        ! After this bloc, A11 is A11 in physical space
+        call ifft2dvector(wf,backward_plan)
+        call ifft2dtensor(Af,backward_plan)
+        call ifft2d(uiuithetaf,backward_plan)
+        !
+        do i=1,2
+        do j=1,2
+        Pibig(m) = Pibig(m) + 0.5d0 * &
+                    sum(wf(:,:,i)*wf(:,:,i)*Af(:,:,j,j))
+        end do
+        end do
+        Pismall(m) = 0.5d0*sum(uiuithetaf) - Pibig(m)
+        !
+        if(mpirank==0)  print *, '** l filted!'
+        !
+        Pibig(m) = psum(Pibig(m)) / (ia*ja)
+        Pismall(m) = psum(Pismall(m)) / (ia*ja)
+        !
+        !
+      enddo
+      !
+      if(mpirank==0)  print *, 'Job finish'
+      !
+      if(mpirank==0) then
+        if (thefilenumb .ne. 0) then
+          outfilename = 'pp/SGS_PiDilat_'//stepname//'.dat'
+        else
+          outfilename = 'pp/SGS_PiDilat.dat'
+        endif
+        
+        call listinit(filename=outfilename,handle=hand_a, &
+                      firstline='nstep time ell Pbig Psmall')
+        do m=1,num_l
+          call listwrite(hand_a,l_lim(m), Pibig(m), Pismall(m))
+        enddo
+        !
+        print *, '>>>>', outfilename
+      endif
+      !
+      call fftw_destroy_plan(forward_plan)
+      call fftw_destroy_plan(backward_plan)
+      call fftw_mpi_cleanup()
+      call fftw_free(c_w)
+      call fftw_free(c_wf)
+      call fftw_free(c_uiuitheta)
+      call fftw_free(c_uiuithetaf)
+      call fftw_free(c_Af)
+      call fftw_free(c_A)
+      call mpistop
+      deallocate(kvec,ksq,Gl)
+      deallocate(l_lim)
+      deallocate(Pibig,Pismall)
+      !
+    end subroutine SGSPi2DDilat
     !
     subroutine SGSE2D(thefilenumb)
       !
